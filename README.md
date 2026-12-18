@@ -25,6 +25,9 @@ with a deterministic fake LLM — no API keys, no model downloads.
   hits, misses, hit rate, evictions, expirations, estimated saved tokens and
   demo dollars.
 - **SQLite persistence** — entries and counters survive restarts.
+- **JSON snapshots** — export/import a warmed cache as one versioned,
+  validated JSON document (embeddings, responses, metadata, timestamps,
+  counters) to move it between hosts or seed a demo.
 - **FastAPI endpoints + Python API + CLI demo.**
 
 ## Architecture
@@ -49,7 +52,7 @@ database) would replace the scan behind the same `lookup()` contract.
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
-python -m pytest          # 30 tests
+python -m pytest          # 39 tests
 semantic-cache-demo       # offline CLI demo
 uvicorn semantic_cache.api:app --app-dir src   # http://127.0.0.1:8000/docs
 ```
@@ -112,12 +115,39 @@ namespaces are isolated — a cached trivia answer never leaks into support.
 ```text
 src/semantic_cache/
   embeddings.py   hashing-vector embedder + cosine similarity
-  cache.py        SemanticCache: lookup/put/get_or_call, TTL, LRU, stats, SQLite
+  cache.py        SemanticCache: lookup/put/get_or_call, TTL, LRU, stats, SQLite, snapshots
+  snapshot.py     snapshot format, strict validation, import result types
   fake_llm.py     deterministic offline fake LLM (invented demo pricing)
   api.py          FastAPI: /health, /v1/complete, /v1/stats, DELETE namespace
   cli.py          scripted demo
-tests/            embeddings, cache behaviour, API, CLI (30 tests)
+tests/            embeddings, cache behaviour, API, CLI, snapshots (39 tests)
 ```
+
+## Snapshots: portable JSON export/import
+
+SQLite keeps the cache alive on one machine; a snapshot moves it. Export
+writes live entries only (expired ones are purged first), sorted so
+snapshots diff cleanly, with a `format`/`version`/`dimension` header:
+
+```python
+from semantic_cache import SemanticCache, SnapshotError
+
+cache.save_snapshot("warm-cache.json")            # all namespaces
+cache.save_snapshot("support.json", namespace="support")
+
+other = SemanticCache("other.db")
+result = other.load_snapshot("warm-cache.json")   # merge: existing ids skipped
+print(result.imported, result.skipped_expired, result.skipped_duplicates)
+other.load_snapshot("warm-cache.json", replace=True)  # clear + restore counters
+```
+
+Import validates the whole document before touching the cache — wrong
+version, dimension mismatch, malformed entries, or duplicate ids raise
+`SnapshotError` and change nothing. Expired entries are skipped by default
+(`skip_expired=False` imports them, after which normal TTL purging applies).
+Merge mode leaves counters untouched; `replace=True` clears each namespace
+present in the snapshot and restores its counters. `snapshot_dict()` /
+`restore_snapshot(data)` expose the same flow without a file.
 
 ## Limitations
 

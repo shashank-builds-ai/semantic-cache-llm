@@ -18,6 +18,13 @@ from pathlib import Path
 
 from .embeddings import HashingEmbedder, cosine_similarity
 from .fake_llm import LLMResult
+from .snapshot import (
+    SNAPSHOT_FORMAT,
+    SNAPSHOT_VERSION,
+    SnapshotError,
+    SnapshotImportResult,
+    validate_snapshot,
+)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS entries (
@@ -259,6 +266,188 @@ class SemanticCache:
         )
         self._conn.commit()
         return cursor.rowcount
+
+    # -- snapshot persistence ------------------------------------------------
+    def snapshot_dict(self, namespace: str | None = None) -> dict:
+        """Versioned JSON-able snapshot of live entries (one namespace or all).
+
+        Expired entries are purged first and never exported. Entries are
+        sorted by (namespace, created_at, id) so snapshots diff cleanly.
+        """
+        now = self._clock()
+        if namespace is not None:
+            namespaces = [namespace]
+        else:
+            namespaces = [
+                row["namespace"]
+                for row in self._conn.execute(
+                    "SELECT namespace FROM entries "
+                    "UNION SELECT namespace FROM counters ORDER BY 1"
+                )
+            ]
+        for name in namespaces:
+            self._purge_expired(name, now)
+        self._conn.commit()
+        entries = []
+        counters = {}
+        for name in namespaces:
+            for row in self._conn.execute(
+                "SELECT * FROM entries WHERE namespace = ? "
+                "ORDER BY created_at, id",
+                (name,),
+            ):
+                entries.append(
+                    {
+                        "id": row["id"],
+                        "namespace": row["namespace"],
+                        "prompt": row["prompt"],
+                        "response": row["response"],
+                        "embedding": json.loads(row["vector"]),
+                        "model": row["model"],
+                        "prompt_tokens": row["prompt_tokens"],
+                        "completion_tokens": row["completion_tokens"],
+                        "cost_usd": row["cost_usd"],
+                        "created_at": row["created_at"],
+                        "expires_at": row["expires_at"],
+                        "last_accessed_at": row["last_accessed_at"],
+                        "access_count": row["access_count"],
+                    }
+                )
+            row = self._conn.execute(
+                "SELECT * FROM counters WHERE namespace = ?", (name,)
+            ).fetchone()
+            if row is not None:
+                counters[name] = {
+                    key: row[key]
+                    for key in ("hits", "misses", "puts", "evictions",
+                                "expirations", "saved_cost_usd", "saved_tokens")
+                }
+        entries.sort(key=lambda e: (e["namespace"], e["created_at"], e["id"]))
+        return {
+            "format": SNAPSHOT_FORMAT,
+            "version": SNAPSHOT_VERSION,
+            "dimension": self.embedder.dimension,
+            "exported_at": now,
+            "entries": entries,
+            "counters": counters,
+        }
+
+    def save_snapshot(
+        self, path: str | Path, namespace: str | None = None
+    ) -> int:
+        """Write a JSON snapshot to ``path``; return the entry count."""
+        snapshot = self.snapshot_dict(namespace)
+        Path(path).write_text(
+            json.dumps(snapshot, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        return len(snapshot["entries"])
+
+    def restore_snapshot(
+        self,
+        data: object,
+        *,
+        replace: bool = False,
+        skip_expired: bool = True,
+    ) -> SnapshotImportResult:
+        """Import a parsed snapshot document, validating before mutating.
+
+        Merge mode (default) keeps existing entries and skips snapshot
+        entries whose id already exists; counters are left untouched.
+        ``replace=True`` first clears every namespace present in the
+        snapshot (entries and counters) and restores its counters.
+        Expired entries are skipped unless ``skip_expired=False``.
+        A corrupt snapshot raises :class:`SnapshotError` and changes
+        nothing.
+        """
+        entries, counters = validate_snapshot(
+            data, dimension=self.embedder.dimension
+        )
+        now = self._clock()
+        live, skipped_expired = [], 0
+        for entry in entries:
+            if skip_expired and entry["expires_at"] <= now:
+                skipped_expired += 1
+            else:
+                live.append(entry)
+        namespaces = tuple(sorted(
+            {entry["namespace"] for entry in entries} | set(counters)
+        ))
+        if replace:
+            for name in namespaces:
+                self._conn.execute(
+                    "DELETE FROM entries WHERE namespace = ?", (name,)
+                )
+                self._conn.execute(
+                    "DELETE FROM counters WHERE namespace = ?", (name,)
+                )
+            for name, values in counters.items():
+                self._conn.execute(
+                    "INSERT INTO counters VALUES (?,?,?,?,?,?,?,?)",
+                    (
+                        name,
+                        values["hits"],
+                        values["misses"],
+                        values["puts"],
+                        values["evictions"],
+                        values["expirations"],
+                        values["saved_cost_usd"],
+                        values["saved_tokens"],
+                    ),
+                )
+        existing = {
+            row["id"] for row in self._conn.execute("SELECT id FROM entries")
+        }
+        imported = skipped_duplicates = 0
+        for entry in live:
+            if entry["id"] in existing:
+                skipped_duplicates += 1
+                continue
+            self._conn.execute(
+                "INSERT INTO entries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    entry["id"],
+                    entry["namespace"],
+                    entry["prompt"],
+                    entry["response"],
+                    json.dumps(entry["embedding"]),
+                    entry["model"],
+                    entry["prompt_tokens"],
+                    entry["completion_tokens"],
+                    entry["cost_usd"],
+                    entry["created_at"],
+                    entry["expires_at"],
+                    entry["last_accessed_at"],
+                    entry["access_count"],
+                ),
+            )
+            existing.add(entry["id"])
+            imported += 1
+        for name in namespaces:
+            self._evict_lru(name)
+        self._conn.commit()
+        return SnapshotImportResult(
+            imported=imported,
+            skipped_expired=skipped_expired,
+            skipped_duplicates=skipped_duplicates,
+            namespaces=namespaces,
+        )
+
+    def load_snapshot(
+        self,
+        path: str | Path,
+        *,
+        replace: bool = False,
+        skip_expired: bool = True,
+    ) -> SnapshotImportResult:
+        """Load a JSON snapshot file written by :meth:`save_snapshot`."""
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise SnapshotError(f"snapshot is not valid JSON: {exc}") from exc
+        return self.restore_snapshot(
+            data, replace=replace, skip_expired=skip_expired
+        )
 
     def close(self) -> None:
         self._conn.close()
