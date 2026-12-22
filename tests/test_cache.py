@@ -135,7 +135,26 @@ def test_invalid_config_rejected():
     with pytest.raises(ValueError):
         SemanticCache(default_threshold=0)
     with pytest.raises(ValueError):
+        SemanticCache(default_ttl_seconds=0)
+    with pytest.raises(ValueError):
         SemanticCache(max_entries_per_namespace=0)
+
+
+def test_invalid_lookup_threshold_rejected(cache):
+    # NaN is the dangerous case: every similarity comparison against it is
+    # False, so an unvalidated NaN threshold would match any entry.
+    cache.get_or_call("refund policy", FakeLLM().complete)
+    for bad in (0, -0.1, 1.01, float("nan")):
+        with pytest.raises(ValueError):
+            cache.lookup("refund policy", threshold=bad)
+
+
+def test_invalid_threshold_never_calls_llm(cache):
+    llm = FakeLLM()
+    with pytest.raises(ValueError):
+        cache.get_or_call("refund policy", llm.complete, threshold=float("nan"))
+    assert llm.calls == 0
+    assert cache.stats().entries == 0
 
 
 def test_nonpositive_ttl_rejected(cache):

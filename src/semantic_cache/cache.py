@@ -107,6 +107,8 @@ class SemanticCache:
     ) -> None:
         if not 0.0 < default_threshold <= 1.0:
             raise ValueError("threshold must be in (0, 1]")
+        if not default_ttl_seconds > 0:
+            raise ValueError("default_ttl_seconds must be positive")
         if max_entries_per_namespace < 1:
             raise ValueError("max_entries_per_namespace must be >= 1")
         self.embedder = HashingEmbedder(dimension)
@@ -157,6 +159,10 @@ class SemanticCache:
         if not prompt.strip():
             raise ValueError("prompt must not be empty")
         threshold = self.default_threshold if threshold is None else threshold
+        # The chained comparison also rejects NaN, which would otherwise
+        # compare False against every similarity and match any entry.
+        if not 0.0 < threshold <= 1.0:
+            raise ValueError("threshold must be in (0, 1]")
         now = self._clock()
         self._purge_expired(namespace, now)
         query = self.embedder.embed(prompt)

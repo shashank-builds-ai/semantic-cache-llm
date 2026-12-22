@@ -52,7 +52,7 @@ database) would replace the scan behind the same `lookup()` contract.
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
-python -m pytest          # 39 tests
+python -m pytest          # 41 tests
 semantic-cache-demo       # offline CLI demo
 uvicorn semantic_cache.api:app --app-dir src   # http://127.0.0.1:8000/docs
 ```
@@ -120,7 +120,7 @@ src/semantic_cache/
   fake_llm.py     deterministic offline fake LLM (invented demo pricing)
   api.py          FastAPI: /health, /v1/complete, /v1/stats, DELETE namespace
   cli.py          scripted demo
-tests/            embeddings, cache behaviour, API, CLI, snapshots (39 tests)
+tests/            embeddings, cache behaviour, API, CLI, snapshots (41 tests)
 ```
 
 ## Snapshots: portable JSON export/import
