@@ -28,6 +28,9 @@ with a deterministic fake LLM — no API keys, no model downloads.
 - **JSON snapshots** — export/import a warmed cache as one versioned,
   validated JSON document (embeddings, responses, metadata, timestamps,
   counters) to move it between hosts or seed a demo.
+- **Threshold calibration** — sweep candidate thresholds over labelled
+  prompt pairs (should-hit / should-miss) and get precision/recall/F1 per
+  threshold plus a recommendation, instead of guessing the cut-off.
 - **FastAPI endpoints + Python API + CLI demo.**
 
 ## Architecture
@@ -52,7 +55,7 @@ database) would replace the scan behind the same `lookup()` contract.
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
-python -m pytest          # 41 tests
+python -m pytest          # 49 tests
 semantic-cache-demo       # offline CLI demo
 uvicorn semantic_cache.api:app --app-dir src   # http://127.0.0.1:8000/docs
 ```
@@ -117,10 +120,11 @@ src/semantic_cache/
   embeddings.py   hashing-vector embedder + cosine similarity
   cache.py        SemanticCache: lookup/put/get_or_call, TTL, LRU, stats, SQLite, snapshots
   snapshot.py     snapshot format, strict validation, import result types
+  calibration.py  labelled-pair threshold sweep (precision/recall/F1)
   fake_llm.py     deterministic offline fake LLM (invented demo pricing)
   api.py          FastAPI: /health, /v1/complete, /v1/stats, DELETE namespace
   cli.py          scripted demo
-tests/            embeddings, cache behaviour, API, CLI, snapshots (41 tests)
+tests/            embeddings, cache behaviour, API, CLI, snapshots, calibration (49 tests)
 ```
 
 ## Snapshots: portable JSON export/import
@@ -148,6 +152,39 @@ version, dimension mismatch, malformed entries, or duplicate ids raise
 Merge mode leaves counters untouched; `replace=True` clears each namespace
 present in the snapshot and restores its counters. `snapshot_dict()` /
 `restore_snapshot(data)` expose the same flow without a file.
+
+## Threshold calibration: pick the cut-off from labelled pairs
+
+The default threshold (0.72) is tuned on the demo set; your prompts will
+differ. Label a small set of prompt pairs -- paraphrases that *should*
+reuse an answer and different questions that *should not* -- and sweep:
+
+```python
+from semantic_cache import calibrate_threshold
+
+pairs = [
+    ("How do I reset my password?", "password reset steps", True),
+    ("What is your refund policy?", "refund policy details", True),
+    ("capital of France", "capital of Japan", False),   # similar words, different answer
+    ("reset my password", "refund policy", False),
+]
+report = calibrate_threshold(pairs)          # thresholds 0.05..1.00
+print(report.recommended_threshold)          # 0.75
+print(report.recommended.precision, report.recommended.recall)  # 1.0 1.0
+print(report.to_csv())                       # full sweep: TP/FP/FN/TN + scores
+```
+
+A pair counts as a predicted hit when its similarity is at or above the
+threshold -- the same rule `lookup()` uses. The recommendation maximises
+F1, breaking ties toward higher precision (a false hit serves a wrong
+answer; a miss only costs a call) and then toward the higher threshold.
+`cache.calibrate_threshold(pairs, apply=True)` runs the sweep with the
+cache's own embedder and adopts the recommendation as its
+`default_threshold`. Calibration is offline: it embeds only the pairs
+you pass and never calls an LLM. The pairs above are illustrative
+sample data -- calibrate on pairs drawn from your own prompt traffic,
+and expect the hashing embedder's lexical limits (see Limitations) to
+show up as pairs no threshold can separate.
 
 ## Limitations
 

@@ -12,10 +12,11 @@ import json
 import sqlite3
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from .calibration import CalibrationPair, CalibrationReport, calibrate_threshold
 from .embeddings import HashingEmbedder, cosine_similarity
 from .fake_llm import LLMResult
 from .snapshot import (
@@ -248,6 +249,26 @@ class SemanticCache:
         result = llm(prompt)
         self.put(prompt, result, namespace=namespace, ttl_seconds=ttl_seconds)
         return Completion(result.text, False, None, namespace)
+
+    def calibrate_threshold(
+        self,
+        pairs: Iterable[CalibrationPair | tuple[str, str, bool]],
+        thresholds: Sequence[float] | None = None,
+        *,
+        apply: bool = False,
+    ) -> CalibrationReport:
+        """Sweep thresholds over labelled pairs using this cache's embedder.
+
+        ``pairs`` are ``CalibrationPair`` objects or
+        ``(prompt_a, prompt_b, should_hit)`` tuples (see
+        :mod:`semantic_cache.calibration`). With ``apply=True`` the
+        recommended threshold becomes this cache's ``default_threshold``
+        for subsequent lookups; otherwise the cache is left unchanged.
+        """
+        report = calibrate_threshold(pairs, embedder=self.embedder, thresholds=thresholds)
+        if apply:
+            self.default_threshold = report.recommended_threshold
+        return report
 
     def stats(self, namespace: str = "default") -> NamespaceStats:
         now = self._clock()
